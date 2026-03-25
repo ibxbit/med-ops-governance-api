@@ -1,0 +1,9 @@
+fastapi==0.115.0
+uvicorn==0.30.6
+sqlalchemy==2.0.34
+psycopg[binary]==3.2.1
+passlib==1.7.4
+PyJWT==2.9.0
+pydantic==2.8.2
+pytest==8.3.2
+requests==2.32.3
