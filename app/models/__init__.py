@@ -1,4 +1,5 @@
 from app.models.auth import AuthToken, PasswordResetRequest
+from app.models.audit import AuditLog
 from app.models.analytics import (
     ActivityEvent,
     AggregationRun,
@@ -42,6 +43,7 @@ from app.models.workflow import (
 __all__ = [
     "ActivityEvent",
     "AggregationRun",
+    "AuditLog",
     "Appointment",
     "AttendanceRecord",
     "AuthToken",

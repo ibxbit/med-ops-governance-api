@@ -5,6 +5,7 @@ from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, Nume
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.core.encryption import EncryptedString
 from app.db.base import Base
 
 
@@ -105,13 +106,15 @@ class Patient(Base):
     __table_args__ = (
         Index("idx_patient_org_name", "organization_id", "name"),
         Index("idx_patient_org_phone", "organization_id", "phone"),
+        Index("idx_patient_org_id_card", "organization_id", "id_card"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id"), nullable=False)
     patient_number: Mapped[str] = mapped_column(String(80), nullable=False)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
-    phone: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    phone: Mapped[str | None] = mapped_column(EncryptedString(512), nullable=True)
+    id_card: Mapped[str | None] = mapped_column(EncryptedString(512), nullable=True)
     gender: Mapped[str | None] = mapped_column(String(20), nullable=True)
     age: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tags: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)

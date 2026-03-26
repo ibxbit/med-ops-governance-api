@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -19,12 +20,20 @@ from app.models.analytics import (
     WorkOrderFact,
 )
 
+logger = logging.getLogger(__name__)
+
 
 class AnalyticsService:
     def __init__(self, db: Session):
         self.db = db
 
     def refresh_metrics(self, organization_id: UUID, start_at: datetime, end_at: datetime) -> int:
+        logger.info(
+            "Starting metrics refresh organization_id=%s window_start=%s window_end=%s",
+            organization_id,
+            start_at,
+            end_at,
+        )
         run = AggregationRun(
             organization_id=organization_id,
             job_type="dashboard_snapshot",
@@ -67,6 +76,13 @@ class AnalyticsService:
                 )
             )
         ) or 0
+        if sent_count == 0:
+            logger.warning(
+                "No message deliveries found for reach-rate calculation organization_id=%s window_start=%s window_end=%s",
+                organization_id,
+                start_at,
+                end_at,
+            )
         reach_rate = float(delivered_count / sent_count) if sent_count > 0 else 0.0
         rows_written += self._upsert_metric(organization_id, "message_reach_rate", start_at, end_at, reach_rate, {})
 
@@ -116,10 +132,16 @@ class AnalyticsService:
         run.rows_written = rows_written
         run.ended_at = datetime.now(timezone.utc)
         self.db.commit()
+        logger.info(
+            "Completed metrics refresh aggregation_run_id=%s organization_id=%s rows_written=%s",
+            run.id,
+            organization_id,
+            rows_written,
+        )
         return rows_written
 
     def dashboard(self, organization_id: UUID, start_at: datetime, end_at: datetime) -> list[MetricSnapshot]:
-        return self.db.scalars(
+        metrics = self.db.scalars(
             select(MetricSnapshot).where(
                 and_(
                     MetricSnapshot.organization_id == organization_id,
@@ -128,6 +150,14 @@ class AnalyticsService:
                 )
             )
         ).all()
+        logger.info(
+            "Loaded dashboard metrics organization_id=%s window_start=%s window_end=%s metric_count=%s",
+            organization_id,
+            start_at,
+            end_at,
+            len(metrics),
+        )
+        return metrics
 
     def search(
         self,
@@ -147,6 +177,7 @@ class AnalyticsService:
         }
         model = domain_map.get(domain)
         if model is None:
+            logger.warning("Rejected analytics search for unsupported domain organization_id=%s domain=%s", organization_id, domain)
             raise ValueError("Unsupported domain")
 
         query = select(model).where(model.organization_id == organization_id)
@@ -200,6 +231,18 @@ class AnalyticsService:
         for row in rows:
             data = {k: v for k, v in row.__dict__.items() if not k.startswith("_")}
             items.append(data)
+        logger.info(
+            "Completed analytics search organization_id=%s domain=%s total=%s page=%s page_size=%s returned=%s has_keyword=%s filters=%s sorts=%s",
+            organization_id,
+            domain,
+            total,
+            page,
+            page_size,
+            len(items),
+            keyword is not None and keyword != "",
+            len(filters),
+            len(sort),
+        )
         return total, items
 
     def create_report_definition(
@@ -226,6 +269,14 @@ class AnalyticsService:
         self.db.add(report)
         self.db.commit()
         self.db.refresh(report)
+        logger.info(
+            "Created report definition report_definition_id=%s organization_id=%s owner_user_id=%s data_scope=%s is_public=%s",
+            report.id,
+            organization_id,
+            owner_user_id,
+            data_scope,
+            is_public,
+        )
         return report
 
     def run_report(self, organization_id: UUID, report_definition_id: UUID, parameters: dict) -> ReportExecution:
@@ -238,6 +289,11 @@ class AnalyticsService:
             )
         )
         if report is None:
+            logger.warning(
+                "Rejected report execution because report definition was not found organization_id=%s report_definition_id=%s",
+                organization_id,
+                report_definition_id,
+            )
             raise ValueError("Report definition not found")
 
         started = datetime.now(timezone.utc)
@@ -252,6 +308,13 @@ class AnalyticsService:
         )
         self.db.add(execution)
         self.db.flush()
+        logger.info(
+            "Started report execution report_execution_id=%s organization_id=%s report_definition_id=%s data_scope=%s",
+            execution.id,
+            organization_id,
+            report_definition_id,
+            report.data_scope,
+        )
 
         scope = report.data_scope
         if scope == "appointments":
@@ -269,11 +332,25 @@ class AnalyticsService:
         else:
             execution.row_count = 0
             execution.result_snapshot = {"scope": scope, "note": "scope not yet implemented"}
+            logger.warning(
+                "Report execution ran with unimplemented data scope report_execution_id=%s report_definition_id=%s scope=%s",
+                execution.id,
+                report_definition_id,
+                scope,
+            )
 
         execution.status = "success"
         execution.finished_at = datetime.now(timezone.utc)
         self.db.commit()
         self.db.refresh(execution)
+        logger.info(
+            "Completed report execution report_execution_id=%s organization_id=%s report_definition_id=%s row_count=%s status=%s",
+            execution.id,
+            organization_id,
+            report_definition_id,
+            execution.row_count,
+            execution.status,
+        )
         return execution
 
     def _upsert_metric(
@@ -306,8 +383,24 @@ class AnalyticsService:
                 metric_value=metric_value,
             )
             self.db.add(metric)
+            logger.info(
+                "Inserted metric snapshot organization_id=%s metric_key=%s bucket_start=%s bucket_end=%s metric_value=%s",
+                organization_id,
+                metric_key,
+                bucket_start,
+                bucket_end,
+                metric_value,
+            )
         else:
             existing.metric_value = metric_value
             existing.dimensions = dimensions
             existing.calculated_at = datetime.now(timezone.utc)
+            logger.info(
+                "Updated metric snapshot organization_id=%s metric_key=%s bucket_start=%s bucket_end=%s metric_value=%s",
+                organization_id,
+                metric_key,
+                bucket_start,
+                bucket_end,
+                metric_value,
+            )
         return 1

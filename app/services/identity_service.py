@@ -29,6 +29,7 @@ class IdentityService:
 
     def register(self, username: str, email: str, password: str) -> User:
         if not validate_password_policy(password):
+            logger.warning("Registration rejected due to password policy violation username=%s email=%s", username, email)
             raise ValueError("Password must be at least 8 chars and contain letters and numbers")
 
         user = User(
@@ -42,29 +43,55 @@ class IdentityService:
             self.db.commit()
         except IntegrityError as exc:
             self.db.rollback()
+            logger.warning(
+                "Registration failed because username or email already exists username=%s email=%s",
+                username,
+                email,
+            )
             raise ValueError("Username or email already exists") from exc
         self.db.refresh(user)
+        logger.info("Registered user successfully user_id=%s username=%s email=%s", user.id, username, email)
         return user
 
     def login(self, username: str, password: str, organization_id: uuid.UUID | None = None) -> tuple[str, int]:
         user = self.db.scalar(select(User).where(User.username == username))
         if user is None:
+            logger.warning("Login failed because user was not found username=%s", username)
             log_event(logger, "auth_login_failed", reason="user_not_found", username=username)
             raise ValueError("Invalid credentials")
 
         now = datetime.now(timezone.utc)
 
         if user.locked_until is not None and user.locked_until > now:
+            logger.warning(
+                "Login rejected because account is locked user_id=%s locked_until=%s",
+                user.id,
+                user.locked_until,
+            )
             log_event(logger, "auth_login_failed", reason="account_locked", user_id=str(user.id))
             raise ValueError(f"Account locked until {user.locked_until.isoformat()}")
 
         if user.account_status != AccountStatusEnum.ACTIVE:
+            logger.warning("Login rejected because account is inactive user_id=%s status=%s", user.id, user.account_status.value)
             log_event(logger, "auth_login_failed", reason="account_inactive", user_id=str(user.id))
             raise ValueError("Account is not active")
 
         if not verify_password(password, user.password_hash):
             self._register_failed_login(user, now)
             self.db.commit()
+            if user.account_status == AccountStatusEnum.LOCKED:
+                logger.warning(
+                    "User account locked after failed login attempts user_id=%s failed_attempts=%s locked_until=%s",
+                    user.id,
+                    user.failed_login_attempts,
+                    user.locked_until,
+                )
+            else:
+                logger.warning(
+                    "Login failed due to invalid password user_id=%s failed_attempts=%s",
+                    user.id,
+                    user.failed_login_attempts,
+                )
             log_event(logger, "auth_login_failed", reason="invalid_password", user_id=str(user.id))
             raise ValueError("Invalid credentials")
 
@@ -82,6 +109,11 @@ class IdentityService:
                 )
             )
             if membership is None:
+                logger.warning(
+                    "Login rejected because user has no active membership user_id=%s organization_id=%s",
+                    user.id,
+                    organization_id,
+                )
                 raise ValueError("User has no active membership in target organization")
             role = membership.role.value
 
@@ -102,6 +134,13 @@ class IdentityService:
         )
         self.db.add(auth_token)
         self.db.commit()
+        logger.info(
+            "User logged in successfully user_id=%s organization_id=%s role=%s expires_in_seconds=%s",
+            user.id,
+            organization_id,
+            role,
+            settings.access_token_expire_minutes * 60,
+        )
         log_event(logger, "auth_login_success", user_id=str(user.id), organization_id=str(organization_id) if organization_id else None)
         return token, settings.access_token_expire_minutes * 60
 
@@ -118,14 +157,16 @@ class IdentityService:
         for token in tokens:
             token.revoked = True
         self.db.commit()
+        logger.info("User logged out user_id=%s revoked_tokens=%s", user_id, len(tokens))
         log_event(logger, "auth_logout", user_id=str(user_id), revoked_tokens=len(tokens))
 
-    def request_password_recovery(self, username_or_email: str) -> str:
+    def request_password_recovery(self, username_or_email: str) -> None:
         user = self.db.scalar(
             select(User).where(or_(User.username == username_or_email, User.email == username_or_email))
         )
         if user is None:
-            return "If account exists, recovery instructions are generated"
+            logger.info("Password recovery requested for unknown account identifier=%s", username_or_email)
+            return
 
         raw_token = create_token(
             subject=str(user.id),
@@ -140,10 +181,12 @@ class IdentityService:
         )
         self.db.add(reset_entry)
         self.db.commit()
-        return raw_token
+        logger.info("Password recovery token issued user_id=%s expires_in_minutes=%s", user.id, settings.reset_token_expire_minutes)
+        logger.info("Password recovery token generated and stored for delivery user_id=%s", user.id)
 
     def verify_password_recovery(self, token: str, new_password: str) -> None:
         if not validate_password_policy(new_password):
+            logger.warning("Password reset rejected due to password policy violation")
             raise ValueError("Password must be at least 8 chars and contain letters and numbers")
 
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -158,16 +201,19 @@ class IdentityService:
             )
         )
         if reset is None:
+            logger.warning("Password reset failed due to invalid or expired token")
             raise ValueError("Invalid or expired reset token")
 
         user = self.db.scalar(select(User).where(User.id == reset.user_id))
         if user is None:
+            logger.error("Password reset failed because linked user does not exist user_id=%s", reset.user_id)
             raise ValueError("User not found")
 
         user.password_hash = get_password_hash(new_password)
         reset.used_at = now
         self._reset_failed_login(user)
         self.db.commit()
+        logger.info("Password reset completed user_id=%s", user.id)
 
     def create_organization(self, actor_user_id: uuid.UUID, name: str, code: str) -> Organization:
         org = Organization(name=name, code=code)
@@ -186,14 +232,26 @@ class IdentityService:
             self.db.commit()
         except IntegrityError as exc:
             self.db.rollback()
+            logger.warning(
+                "Organization creation failed due to duplicate name/code actor_user_id=%s name=%s code=%s",
+                actor_user_id,
+                name,
+                code,
+            )
             raise ValueError("Organization name or code already exists") from exc
 
         self.db.refresh(org)
+        logger.info("Organization created organization_id=%s actor_user_id=%s code=%s", org.id, actor_user_id, code)
         return org
 
     def join_organization(self, actor_user_id: uuid.UUID, organization_code: str) -> UserOrganizationRole:
         org = self.db.scalar(select(Organization).where(Organization.code == organization_code))
         if org is None:
+            logger.warning(
+                "Join organization failed because organization was not found actor_user_id=%s organization_code=%s",
+                actor_user_id,
+                organization_code,
+            )
             raise ValueError("Organization not found")
 
         membership = self.db.scalar(
@@ -205,8 +263,15 @@ class IdentityService:
             )
         )
         if membership is not None and membership.membership_status == MembershipStatusEnum.ACTIVE:
+            logger.info(
+                "Join organization skipped because membership is already active user_id=%s organization_id=%s role=%s",
+                actor_user_id,
+                org.id,
+                membership.role.value,
+            )
             return membership
 
+        created_membership = membership is None
         if membership is None:
             membership = UserOrganizationRole(
                 user_id=actor_user_id,
@@ -220,6 +285,13 @@ class IdentityService:
 
         self.db.commit()
         self.db.refresh(membership)
+        logger.info(
+            "Organization membership activated user_id=%s organization_id=%s role=%s created=%s",
+            actor_user_id,
+            org.id,
+            membership.role.value,
+            created_membership,
+        )
         return membership
 
     def role_permissions(self, role: RoleEnum) -> list[dict[str, str]]:

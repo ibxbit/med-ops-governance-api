@@ -42,7 +42,7 @@ class TaskActionRequest(BaseModel):
     task_id: UUID
     action: str
     comment: str | None = None
-    attachments: list[dict] = Field(default_factory=list)
+    attachments: list[UUID] = Field(default_factory=list)
 
 
 class TaskResponse(BaseModel):
@@ -52,3 +52,34 @@ class TaskResponse(BaseModel):
     assignee_user_id: UUID
     status: TaskStatusEnum
     due_at: datetime | None
+
+
+class AttachmentUploadRequest(BaseModel):
+    organization_id: UUID
+    process_instance_id: UUID
+    file_name: str = Field(min_length=1, max_length=255)
+    content_type: str = Field(min_length=1, max_length=120)
+    content_base64: str = Field(min_length=1)
+    retention_until: datetime | None = None
+
+
+class AttachmentUploadResponse(BaseModel):
+    attachment_id: UUID
+    process_instance_id: UUID
+    file_name: str
+    content_type: str
+    file_size_bytes: int
+    checksum_sha256: str
+    uploaded_at: datetime
+
+
+class AttachmentReadResponse(BaseModel):
+    attachment_id: UUID
+    process_instance_id: UUID
+    task_id: UUID | None
+    file_name: str
+    content_type: str
+    file_size_bytes: int
+    checksum_sha256: str
+    content_base64: str
+    uploaded_at: datetime

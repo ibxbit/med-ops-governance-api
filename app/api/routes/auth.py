@@ -46,8 +46,8 @@ def logout(current_user=Depends(get_current_user), db: Session = Depends(get_db)
 
 @router.post("/password/recovery")
 def request_password_recovery(payload: PasswordRecoveryRequest, db: Session = Depends(get_db)):
-    token_or_message = IdentityService(db).request_password_recovery(payload.username_or_email)
-    return {"message": "Recovery accepted", "recovery_token": token_or_message}
+    IdentityService(db).request_password_recovery(payload.username_or_email)
+    return {"message": "If the account exists, a recovery token has been sent"}
 
 
 @router.post("/password/recovery/verify")

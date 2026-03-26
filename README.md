@@ -16,6 +16,14 @@ PowerShell:
 $env:JWT_SECRET="replace-with-strong-secret"
 ```
 
+Recommended security env vars:
+
+```bash
+export FIELD_ENCRYPTION_KEY="32-byte-or-longer-secret"
+export ENFORCE_HTTPS="true"
+export ALLOW_INSECURE_LOCALHOST="false"
+```
+
 ```bash
 docker compose up --build
 ```
@@ -109,4 +117,7 @@ Expected: unit and API tests complete with final summary line.
 
 - The API reads `DATABASE_URL` from environment; default is container-friendly (`db` hostname).
 - `JWT_SECRET` is mandatory; app fails fast on startup if missing.
+- `FIELD_ENCRYPTION_KEY` is optional; when omitted the app derives field-encryption from `JWT_SECRET`.
+- `ALLOW_INSECURE_LOCALHOST` defaults to `true` for local tooling; set it to `false` in production.
+- In production behind a reverse proxy, set `X-Forwarded-Proto: https` so HTTPS enforcement can validate transport.
 - The stack is self-contained in Docker Compose (zero private local dependency required for runtime).

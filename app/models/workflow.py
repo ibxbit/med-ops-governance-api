@@ -118,7 +118,10 @@ class ProcessTask(Base):
 
 class WorkflowAttachment(Base):
     __tablename__ = "workflow_attachments"
-    __table_args__ = (Index("idx_attachment_instance", "process_instance_id"),)
+    __table_args__ = (
+        Index("idx_attachment_instance", "process_instance_id"),
+        Index("idx_attachment_org", "organization_id", "uploaded_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id"), nullable=False)
@@ -127,6 +130,8 @@ class WorkflowAttachment(Base):
     )
     task_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("process_tasks.id"), nullable=True)
     file_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    content_type: Mapped[str] = mapped_column(String(120), nullable=False)
+    file_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     storage_path: Mapped[str] = mapped_column(String(500), nullable=False)
     checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     retention_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -2,12 +2,15 @@ import csv
 import io
 import logging
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from uuid import UUID
+import uuid
 
 from sqlalchemy import and_, func, select, text
 from sqlalchemy.orm import Session
 
 from app.core.logging import log_event
+from app.models.analytics import Appointment, Doctor, ExpenseFact, Patient
 from app.models.enums import BatchDetailStatusEnum, BatchStatusEnum, ExportJobStatusEnum, QualityIssueTypeEnum, RoleEnum
 from app.models.governance import (
     DataDictionary,
@@ -62,15 +65,33 @@ class GovernanceService:
             )
         )
         if template is None:
+            logger.warning(
+                "Export job creation failed because template was not found organization_id=%s template_id=%s requester_user_id=%s",
+                organization_id,
+                template_id,
+                requester_user_id,
+            )
             raise ValueError("E_EXPORT_TEMPLATE_NOT_FOUND")
 
         selected = selected_fields or template.whitelist_fields
         disallowed = [f for f in selected if f not in template.whitelist_fields]
         if disallowed:
+            logger.warning(
+                "Export job creation failed because selected fields are not allowed organization_id=%s template_id=%s disallowed_fields=%s",
+                organization_id,
+                template_id,
+                disallowed,
+            )
             raise ValueError(f"E_EXPORT_FIELD_NOT_ALLOWED:{','.join(disallowed)}")
 
         role_rule = template.role_desensitization_rules.get(requester_role.value)
         if role_rule is None:
+            logger.warning(
+                "Export job creation failed because role has no permission organization_id=%s template_id=%s requester_role=%s",
+                organization_id,
+                template_id,
+                requester_role.value,
+            )
             raise ValueError("E_EXPORT_PERMISSION_DENIED")
 
         job = ExportJob(
@@ -89,6 +110,14 @@ class GovernanceService:
         self._trace(job, "create", "ok", "export job created", {"selected_fields": selected})
         self.db.commit()
         self.db.refresh(job)
+        logger.info(
+            "Created export job organization_id=%s export_job_id=%s requester_user_id=%s template_id=%s selected_fields=%s",
+            organization_id,
+            job.id,
+            requester_user_id,
+            template.id,
+            len(selected),
+        )
         return job
 
     def create_export_template(
@@ -111,6 +140,14 @@ class GovernanceService:
         self.db.add(template)
         self.db.commit()
         self.db.refresh(template)
+        logger.info(
+            "Created export template organization_id=%s export_template_id=%s resource=%s created_by=%s whitelist_fields=%s",
+            organization_id,
+            template.id,
+            resource,
+            created_by,
+            len(whitelist_fields),
+        )
         return template
 
     def execute_export_job(self, organization_id: UUID, job_id: UUID) -> ExportJob:
@@ -123,13 +160,31 @@ class GovernanceService:
             )
         )
         if job is None:
+            logger.warning(
+                "Export execution failed because export job was not found organization_id=%s job_id=%s",
+                organization_id,
+                job_id,
+            )
             raise ValueError("E_EXPORT_TEMPLATE_NOT_FOUND")
 
         template = self.db.scalar(select(ExportTemplate).where(ExportTemplate.id == job.template_id))
         if template is None:
+            logger.warning(
+                "Export execution failed because export template was not found organization_id=%s job_id=%s template_id=%s",
+                organization_id,
+                job_id,
+                job.template_id,
+            )
             raise ValueError("E_EXPORT_TEMPLATE_NOT_FOUND")
 
         try:
+            logger.info(
+                "Starting export job execution organization_id=%s job_id=%s template_id=%s resource=%s",
+                organization_id,
+                job.id,
+                template.id,
+                job.resource,
+            )
             role_rule = template.role_desensitization_rules.get(job.role_at_request_time, {})
             mask_fields = set(role_rule.get("mask_fields", []))
 
@@ -138,7 +193,7 @@ class GovernanceService:
             self._trace(job, "validate", "ok", "validation started", {})
             log_event(logger, "governance_export_validating", job_id=str(job.id), organization_id=str(job.organization_id))
 
-            rows = self._fetch_resource_rows(job.resource, job.query_payload)
+            rows = self._fetch_resource_rows(organization_id=organization_id, resource=job.resource, query_payload=job.query_payload)
             output_rows = []
             for row in rows:
                 out = {}
@@ -163,6 +218,14 @@ class GovernanceService:
             log_event(logger, "governance_export_succeeded", job_id=str(job.id), file_path=file_path, total_rows=job.total_rows)
             self.db.commit()
             self.db.refresh(job)
+            logger.info(
+                "Completed export job execution organization_id=%s job_id=%s status=%s total_rows=%s result_file_path=%s",
+                organization_id,
+                job.id,
+                job.status.value,
+                job.total_rows,
+                file_path,
+            )
             return job
         except Exception as exc:
             job.status = ExportJobStatusEnum.FAILED
@@ -173,6 +236,13 @@ class GovernanceService:
             log_event(logger, "governance_export_failed", job_id=str(job.id), error_code="E_EXPORT_RUNTIME")
             self.db.commit()
             self.db.refresh(job)
+            logger.error(
+                "Export job execution failed organization_id=%s job_id=%s error_code=%s",
+                organization_id,
+                job.id,
+                job.error_code,
+                exc_info=True,
+            )
             raise
 
     def upsert_dictionary(
@@ -189,6 +259,7 @@ class GovernanceService:
         allowed_values: list,
         coding_rule: str | None,
     ) -> DataDictionary:
+        created = False
         item = self.db.scalar(
             select(DataDictionary).where(
                 and_(
@@ -213,6 +284,7 @@ class GovernanceService:
                 updated_by=actor_user_id,
             )
             self.db.add(item)
+            created = True
         else:
             item.field_type = field_type
             item.required = required
@@ -225,6 +297,14 @@ class GovernanceService:
 
         self.db.commit()
         self.db.refresh(item)
+        logger.info(
+            "Upserted data dictionary rule organization_id=%s dataset=%s field_name=%s created=%s updated_by=%s",
+            organization_id,
+            dataset,
+            field_name,
+            created,
+            actor_user_id,
+        )
         return item
 
     def import_batch(
@@ -236,6 +316,14 @@ class GovernanceService:
         source_file_path: str,
         rows: list[dict],
     ) -> ImportBatch:
+        logger.info(
+            "Starting import batch organization_id=%s dataset=%s batch_number=%s total_rows=%s actor_user_id=%s",
+            organization_id,
+            dataset,
+            batch_number,
+            len(rows),
+            actor_user_id,
+        )
         log_event(logger, "governance_import_started", organization_id=str(organization_id), dataset=dataset, total_rows=len(rows))
         batch = ImportBatch(
             organization_id=organization_id,
@@ -272,6 +360,12 @@ class GovernanceService:
             )
         ).all()
         if not rules:
+            logger.warning(
+                "Import batch failed because dataset dictionary rules were not found organization_id=%s dataset=%s batch_id=%s",
+                organization_id,
+                dataset,
+                batch.id,
+            )
             log_event(logger, "governance_import_failed", organization_id=str(organization_id), dataset=dataset, error_code="E_DATASET_NOT_FOUND")
             raise ValueError("E_DATASET_NOT_FOUND")
 
@@ -325,6 +419,23 @@ class GovernanceService:
                 metadata={"batch_id": str(batch.id)},
             )
             batch.status = BatchStatusEnum.IMPORTED
+            logger.info(
+                "Import batch validated and versioned organization_id=%s dataset=%s batch_id=%s version_id=%s success_rows=%s",
+                organization_id,
+                dataset,
+                batch.id,
+                version.id,
+                success,
+            )
+        else:
+            logger.warning(
+                "Import batch completed with validation errors organization_id=%s dataset=%s batch_id=%s success_rows=%s error_rows=%s",
+                organization_id,
+                dataset,
+                batch.id,
+                success,
+                errors,
+            )
 
         log_event(
             logger,
@@ -339,6 +450,15 @@ class GovernanceService:
 
         self.db.commit()
         self.db.refresh(batch)
+        logger.info(
+            "Finished import batch organization_id=%s dataset=%s batch_id=%s status=%s success_rows=%s error_rows=%s",
+            organization_id,
+            dataset,
+            batch.id,
+            batch.status.value,
+            success,
+            errors,
+        )
         return batch
 
     def rollback_to_version(
@@ -359,6 +479,12 @@ class GovernanceService:
             )
         )
         if target is None:
+            logger.warning(
+                "Rollback failed because target version was not found organization_id=%s dataset=%s target_version_id=%s",
+                organization_id,
+                dataset,
+                target_version_id,
+            )
             raise ValueError("E_VERSION_NOT_FOUND")
 
         new_version = self._create_new_version(
@@ -379,6 +505,14 @@ class GovernanceService:
         )
         self.db.commit()
         self.db.refresh(new_version)
+        logger.info(
+            "Rolled back dataset to new version organization_id=%s dataset=%s target_version_id=%s new_version_id=%s actor_user_id=%s",
+            organization_id,
+            dataset,
+            target.id,
+            new_version.id,
+            actor_user_id,
+        )
         return new_version
 
     def run_retry_tasks(self, limit: int = 100) -> int:
@@ -399,6 +533,7 @@ class GovernanceService:
         task_ids = [row[0] for row in rows]
         if not task_ids:
             self.db.commit()
+            logger.info("Retry scheduler found no pending tasks limit=%s", limit)
             return 0
 
         tasks = self.db.scalars(select(RetryTask).where(RetryTask.id.in_(task_ids))).all()
@@ -408,6 +543,13 @@ class GovernanceService:
                 task.status = "dead"
                 task.last_error_code = "E_RETRY_EXHAUSTED"
                 task.last_error_message = ERROR_CODES["E_RETRY_EXHAUSTED"]
+                logger.warning(
+                    "Retry task moved to dead-letter because retries are exhausted task_id=%s task_type=%s current_retry=%s max_retries=%s",
+                    task.id,
+                    task.task_type,
+                    task.current_retry,
+                    task.max_retries,
+                )
                 continue
 
             task.current_retry += 1
@@ -416,20 +558,41 @@ class GovernanceService:
                 task.status = "done"
                 task.last_error_code = None
                 task.last_error_message = None
+                logger.info(
+                    "Retry task completed task_id=%s task_type=%s current_retry=%s",
+                    task.id,
+                    task.task_type,
+                    task.current_retry,
+                )
             except Exception as exc:
                 if task.current_retry >= task.max_retries:
                     task.status = "dead"
                     task.last_error_code = "E_RETRY_EXHAUSTED"
                     task.last_error_message = str(exc)
+                    logger.error(
+                        "Retry task failed and exhausted retries task_id=%s task_type=%s current_retry=%s",
+                        task.id,
+                        task.task_type,
+                        task.current_retry,
+                        exc_info=True,
+                    )
                 else:
                     task.status = "pending"
                     backoff_minutes = 2 ** task.current_retry
                     task.next_retry_at = now + timedelta(minutes=backoff_minutes)
                     task.last_error_code = "E_SCHED_RETRY"
                     task.last_error_message = str(exc)
+                    logger.warning(
+                        "Retry task failed and was rescheduled task_id=%s task_type=%s current_retry=%s next_retry_at=%s",
+                        task.id,
+                        task.task_type,
+                        task.current_retry,
+                        task.next_retry_at,
+                    )
             processed += 1
 
         self.db.commit()
+        logger.info("Retry scheduler processed tasks processed=%s limit=%s", processed, limit)
         return processed
 
     def _validate_row(self, row: dict, rules: list[DataDictionary], unique_maps: dict[str, set]) -> tuple[str | None, str | None]:
@@ -532,7 +695,7 @@ class GovernanceService:
             to_version_id=to_version_id,
             operation=operation,
             operation_ref=operation_ref,
-            metadata=metadata,
+            lineage_metadata=metadata,
         )
         self.db.add(lineage)
 
@@ -564,18 +727,92 @@ class GovernanceService:
         _ = buffer.getvalue()
         return f"/exports/{job_id}.csv"
 
-    def _fetch_resource_rows(self, resource: str, query_payload: dict) -> list[dict]:
-        _ = query_payload
-        if resource == "patients":
-            return [
-                {"id": "p-001", "name": "Alice", "phone": "13800001111", "id_card": "1234567890"},
-                {"id": "p-002", "name": "Bob", "phone": "13800002222", "id_card": "2234567890"},
-            ]
-        if resource == "appointments":
-            return [
-                {"appointment_number": "A-001", "patient_name": "Alice", "doctor_name": "Dr.Z"},
-            ]
-        return [{"resource": resource, "status": "ok"}]
+    def _fetch_resource_rows(self, organization_id: UUID, resource: str, query_payload: dict) -> list[dict]:
+        resource_model_map = {
+            "patients": Patient,
+            "appointments": Appointment,
+            "doctors": Doctor,
+            "expenses": ExpenseFact,
+        }
+        model = resource_model_map.get(resource)
+        if model is None:
+            raise ValueError(f"Unsupported export resource: {resource}")
+
+        query = select(model).where(model.organization_id == organization_id)
+        query = self._apply_query_filters(query, model, query_payload.get("filters", []))
+        query = self._apply_query_sort(query, model, query_payload.get("sort", []))
+
+        raw_limit = query_payload.get("limit", 1000)
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError):
+            limit = 1000
+        limit = max(1, min(limit, 10000))
+
+        rows = self.db.scalars(query.limit(limit)).all()
+        return [self._serialize_model_row(row) for row in rows]
+
+    def _apply_query_filters(self, query, model, filters: list[dict]):
+        for clause in filters:
+            if not isinstance(clause, dict):
+                continue
+            field = clause.get("field")
+            op = clause.get("op")
+            value = clause.get("value")
+            column = getattr(model, field, None)
+            if column is None:
+                continue
+            if op == "eq":
+                query = query.where(column == value)
+            elif op == "ne":
+                query = query.where(column != value)
+            elif op == "gt":
+                query = query.where(column > value)
+            elif op == "gte":
+                query = query.where(column >= value)
+            elif op == "lt":
+                query = query.where(column < value)
+            elif op == "lte":
+                query = query.where(column <= value)
+            elif op == "in" and isinstance(value, list):
+                query = query.where(column.in_(value))
+            elif op == "contains" and isinstance(value, str):
+                query = query.where(column.ilike(f"%{value}%"))
+            elif op == "between" and isinstance(value, list) and len(value) == 2:
+                query = query.where(and_(column >= value[0], column <= value[1]))
+        return query
+
+    def _apply_query_sort(self, query, model, sorts: list[dict]):
+        for clause in sorts:
+            if not isinstance(clause, dict):
+                continue
+            field = clause.get("field")
+            direction = str(clause.get("direction", "asc")).lower()
+            column = getattr(model, field, None)
+            if column is None:
+                continue
+            query = query.order_by(column.desc() if direction == "desc" else column.asc())
+        return query
+
+    def _serialize_model_row(self, row) -> dict:
+        output = {}
+        for key, value in row.__dict__.items():
+            if key.startswith("_"):
+                continue
+            output[key] = self._to_export_value(value)
+        return output
+
+    @staticmethod
+    def _to_export_value(value):
+        if isinstance(value, datetime):
+            return value.isoformat()
+        if isinstance(value, (UUID, uuid.UUID)):
+            return str(value)
+        if isinstance(value, Decimal):
+            return float(value)
+        if hasattr(value, "value"):
+            return value.value
+        return value
 
     @staticmethod
     def _mask_value(value):

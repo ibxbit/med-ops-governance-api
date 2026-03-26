@@ -9,10 +9,14 @@ from app.api.routes.governance import router as governance_router
 from app.api.routes.organizations import router as organizations_router
 from app.api.routes.permissions import router as permissions_router
 from app.api.routes.workflow import router as workflow_router
+from app.middleware.audit import AuditTrailMiddleware
+from app.middleware.https import EnforceHTTPSMiddleware
 from app.db.base import Base
 from app.db.session import engine
 
 app = FastAPI(title="Medical Operations and Process Governance API")
+app.add_middleware(AuditTrailMiddleware)
+app.add_middleware(EnforceHTTPSMiddleware)
 
 
 @app.on_event("startup")
